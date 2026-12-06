@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "attndelta"
+version = "0.1.0"
+description = "AttnDelta: Hybrid 3:1 Complex Kimi Delta Attention + Global RNoPE Gated Attention with Block Attention Residuals and PolarExpress-NorMuon"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Anton Dziuin" }]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.0",
+]
+
+[project.optional-dependencies]
+eval = [
+    "scipy>=1.11.0",
+    "matplotlib>=3.8.0",
+    "tiktoken>=0.7.0",
+    "datasets>=2.20.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "scipy>=1.11.0",
+    "matplotlib>=3.8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/antondziuin/AttnDelta"
+Repository = "https://github.com/antondziuin/AttnDelta"
+"Model Weights" = "https://huggingface.co/AntonDziuin/AttnDelta-125M"
+
+[tool.setuptools.packages.find]
+include = ["attndelta*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,17 @@
+# Core runtime & model
+torch>=2.4.0
+numpy>=1.26.0
+safetensors>=0.4.0
+
+# Data preparation, statistical analysis & 300-DPI figures
+scipy>=1.11.0
+matplotlib>=3.8.0
+tiktoken>=0.7.0
+datasets>=2.20.0
+
+# Testing
+pytest>=8.0.0
+
+# Optional CUDA fast paths (Linux + NVIDIA GPU; automatic pure-PyTorch fallback on CPU/Windows):
+#   pip install flash-linear-attention
+#   pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"

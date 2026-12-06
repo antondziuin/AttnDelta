@@ -1,0 +1,29 @@
+# Python & Tests
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Secrets & Environment
+.env
+.env.*
+*.pem
+*.key
+
+# Large Data, Checkpoints & Local Scratch
+data/
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.tmp
+logs/
+*.log
+results/raw/
