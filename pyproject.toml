@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "attndelta"
-version = "0.1.0"
+version = "1.0.1"
 description = "AttnDelta: Hybrid 3:1 Complex Kimi Delta Attention + Global RNoPE Gated Attention with Block Attention Residuals and PolarExpress-NorMuon"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -14,6 +14,7 @@ dependencies = [
     "torch>=2.4.0",
     "numpy>=1.26.0",
     "safetensors>=0.4.0",
+    "huggingface-hub>=0.23.0",
 ]
 
 [project.optional-dependencies]

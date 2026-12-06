@@ -13,7 +13,7 @@ Open-source architecture, fused Triton kernels, `PolarExpress-NorMuon` optimizer
 
 ### Key 3-Seed Findings (`15/15` Complete, `15/15` FP32 Cache Parity PASS, `0` QK-Clip Triggers)
 
-1. **`AttnDelta` (`block_attnres_kda`) ranks #1 across all 5 evaluation lengths (`1K`–`16K`)**: achieves **`32.95 ± 0.18`** `2K` validation perplexity (best single seed: `32.768`), **`32.90 ± 0.16`** at `4K` ($2\times$ training length — still improving past training context), and **`38.17 ± 1.15`** at `16K` ($8\times$ extrapolation).
+1. **`AttnDelta` (`block_attnres_kda`) ranks #1 on mean PPL across all 5 evaluation lengths (`1K`–`16K`)**: achieves **`32.95 ± 0.18`** `2K` validation perplexity (best single seed: `32.768`), **`32.90 ± 0.16`** at `4K` ($2\times$ training length — still improving past training context), and **`38.17 ± 1.15`** at `16K` ($8\times$ extrapolation; statistically tied with Static 4-HC at `16K`, $p = 0.955$).
 2. **Eliminates RoPE `8x` Extrapolation Collapse**: `E0-Baseline` (standard RoPE Transformer) degrades from `34.53 ± 0.10` (`2K`) to **`114.85 ± 33.71`** at `16K` (`82.59`–`149.84`), whereas all four `3:1 CKDA + Global RNoPE` arms hold `38.17`–`40.42` PPL (`-76.68` PPL improvement for `AttnDelta` vs `E0`, `3/3` seed wins).
 3. **Block Attention Residuals Outperform Every Competing Residual Topology on Parameter-Matched Hybrids (`132.17M–132.30M`)**:
    - vs. **F3 Standard Residual**: **`-0.879 ± 0.177`** at `2K` ($p = 0.0133^*$, $d_z = -4.96$, `3/3` wins) and **`-0.826 ± 0.062`** at `4K` ($p = 0.0019^{**}$, $d_z = -13.27$, `3/3` wins).
@@ -132,7 +132,8 @@ from attndelta import AttnDeltaConfig, AttnDeltaModel
 cfg_path = hf_hub_download("AntonDziuin/AttnDelta-125M", "config.json")
 wt_path = hf_hub_download("AntonDziuin/AttnDelta-125M", "model.safetensors")
 
-cfg = AttnDeltaConfig.from_dict(json.loads(open(cfg_path, encoding="utf-8").read()))
+with open(cfg_path, encoding="utf-8") as f:
+    cfg = AttnDeltaConfig.from_dict(json.load(f))
 model = AttnDeltaModel(cfg).to(torch.bfloat16).eval()
 load_model(model, wt_path, strict=True)  # preserves tied tok_emb/lm_head with 0 missing keys
 

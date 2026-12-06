@@ -48,6 +48,8 @@ pipeline_tag: text-generation
 
 ## Fixed-Span Long-Context Perplexity (`1K -> 16K`, Zero-Confound `131,072` Identical Tokens)
 
+> **Parameter Accounting Note:** The 4 hybrid `3:1 CKDA + Global RNoPE` residual-topology arms are parameter-matched within **`0.10%`** (`132.17M–132.30M` total / `93.54M–93.67M` non-embedding). The pure-attention `e0_baseline` has `123.61M` total (`84.97M` non-embedding, `-6.5%` total) because it omits KDA low-rank gates, Qwen output gates, and Canon-C convolutions.
+
 ### 3-Seed Final Results (`seeds = 42, 43, 44`, `15/15` Complete)
 
 | Arm | Params (M) | `1K` PPL | **`2K` PPL (Train L)** | `4K` PPL | `8K` PPL | **`16K` PPL (8x Extrap)** | Cache Parity |
@@ -58,17 +60,21 @@ pipeline_tag: text-generation
 | `mhc_kda` | 132.30 | 35.21 ± 0.32 | 33.98 ± 0.31 | 33.86 ± 0.23 | 36.39 ± 0.42 | 40.42 ± 1.19 | 3/3 PASS |
 | `e0_baseline` (RoPE Transformer) | 123.61 | 35.73 ± 0.10 | 34.53 ± 0.10 | 34.94 ± 0.05 | 39.59 ± 0.30 | 114.85 ± 33.71 | 3/3 PASS |
 
-> **Bonus `32K` (`16×` Training Length) Zero-Shot Probe (`seed=44`, `4 × 32,768 = 131,072` fixed-span tokens):**
+> **Bonus `32K` (`16×` Training Length) Zero-Shot Probe (single-seed `n = 1`, `seed = 44`, `4 × 32,768 = 131,072` fixed-span tokens; raw log in GitHub [`results/bonus_32k_ppl.json`](https://github.com/antondziuin/AttnDelta/blob/main/results/bonus_32k_ppl.json)):**
 > **`block_attnres_kda`** holds **`39.600` PPL** (`3.34 GB`) and **`static4hc_kda`** holds **`39.262` PPL** (`2.69 GB`) at `32,768` tokens, whereas **`e0_baseline`** (RoPE) collapses nearly **`10×` to `385.069` PPL** (`2K: 31.715 / 31.875 / 33.071` on the same `4 × 32K` span grid).
 
 ### Paired Significance (`block_attnres_kda` vs. Baselines, matched across `n = 3` seeds)
 
-- **vs. `e0_baseline` (RoPE Transformer):** `2K` **`-1.582 ± 0.167`** (`p = 0.0037**`, $d_z = -9.50$, `3/3` wins) | `4K` **`-2.036 ± 0.116`** (`p = 0.0011**`, $d_z = -17.50$) | `8K` **`-4.602 ± 0.775`** (`p = 0.0093**`) | `16K` **`-76.681 ± 33.339`** (`p = 0.0576`, $d_z = -2.30$, `3/3` wins).
-- **vs. `f3_kda_rnope` (Standard Residual):** `2K` **`-0.879 ± 0.177`** (`p = 0.0133*`, $d_z = -4.96$, `3/3` wins) | `4K` **`-0.826 ± 0.062`** (`p = 0.0019**`, $d_z = -13.27$, `3/3` wins) | `16K` `-1.381 ± 2.165` (`p = 0.3842`, `2/3` wins).
-- **vs. `mhc_kda` (Sinkhorn mHC, `m=4`):** `2K` `-1.025 ± 0.452` (`p = 0.0592`, $d_z = -2.27$, `3/3` wins) | `4K` **`-0.957 ± 0.363`** (`p = 0.0448*`) | `8K` **`-1.402 ± 0.097`** (`p = 0.0016**`) | `16K` **`-2.247 ± 0.214`** (`p = 0.0030**`, $d_z = -10.52$, `3/3` wins).
-- **vs. `static4hc_kda` (Static 4-HC, `m=4`):** `2K` `-0.350 ± 0.164` (`p = 0.0664`, $d_z = -2.13$, `3/3` wins) | `4K` **`-0.378 ± 0.117`** (`p = 0.0302*`, $d_z = -3.25$, `3/3` wins) | `16K` `-0.028 ± 0.773` (`p = 0.9551`).
+*Statistical Note: With `n = 3` paired seeds (`df = 2`), two-sided paired Student $t$-test $p$-values reflect small-sample power, and the exact two-sided Wilcoxon signed-rank test has a discrete minimum possible $p$-value of $2^{-(3-1)} = 0.25$ (achieved whenever `3/3` seeds win). `AttnDelta-125M` ranks #1 on mean PPL at all 5 lengths (statistically tied with `static4hc_kda` at `16K`, `p = 0.955`).*
+
+- **vs. `e0_baseline` (RoPE Transformer):** `2K` **`-1.582 ± 0.167`** (`p = 0.0037**`, $d_z = -9.50$, W `0.25`, `3/3` wins) | `4K` **`-2.036 ± 0.116`** (`p = 0.0011**`, $d_z = -17.50$) | `8K` **`-4.602 ± 0.775`** (`p = 0.0093**`) | `16K` **`-76.681 ± 33.339`** (`p = 0.0576`, $d_z = -2.30$, `3/3` wins).
+- **vs. `f3_kda_rnope` (Standard Residual):** `2K` **`-0.879 ± 0.177`** (`p = 0.0133*`, $d_z = -4.96$, W `0.25`, `3/3` wins) | `4K` **`-0.826 ± 0.062`** (`p = 0.0019**`, $d_z = -13.27$, `3/3` wins) | `16K` `-1.381 ± 2.165` (`p = 0.3842`, `2/3` wins).
+- **vs. `mhc_kda` (Sinkhorn mHC, `m=4`):** `2K` `-1.025 ± 0.452` (`p = 0.0592`, $d_z = -2.27$, W `0.25`, `3/3` wins) | `4K` **`-0.957 ± 0.363`** (`p = 0.0448*`) | `8K` **`-1.402 ± 0.097`** (`p = 0.0016**`) | `16K` **`-2.247 ± 0.214`** (`p = 0.0030**`, $d_z = -10.52$, `3/3` wins).
+- **vs. `static4hc_kda` (Static 4-HC, `m=4`):** `2K` `-0.350 ± 0.164` (`p = 0.0664`, $d_z = -2.13$, W `0.25`, `3/3` wins) | `4K` **`-0.378 ± 0.117`** (`p = 0.0302*`, $d_z = -3.25$, `3/3` wins) | `16K` `-0.028 ± 0.773` (`p = 0.9551`, statistically tied).
 
 ### Efficiency & Stability (A100-SXM4-80GB `seed=42` Reference + 3-Seed Peak VRAM)
+
+*Hardware Note: Confirmation seeds ran across heterogeneous GPUs (NVIDIA A100-SXM4-80GB and RTX PRO 6000 96 GB); mathematical quality (`val_ppl`, cache parity) and peak VRAM are hardware-invariant, while throughput columns report the strictly apples-to-apples homogeneous A100-SXM4-80GB (`seed=42`) reference.*
 
 | Arm | Peak VRAM (GB, 3-seed) | A100 Train (`tok/s`) | A100 `B=1` Decode (`tok/s`) | Max QK Logit (mean) | QK-Clip Triggers |
 |---|---:|---:|---:|---:|---:|
@@ -89,7 +95,7 @@ pipeline_tag: text-generation
 ## Loading Checkpoints
 
 ```bash
-pip install "attndelta @ git+https://github.com/antondziuin/AttnDelta.git" huggingface-hub
+pip install "attndelta @ git+https://github.com/antondziuin/AttnDelta.git"
 ```
 
 ```python
@@ -104,9 +110,18 @@ from attndelta import AttnDeltaConfig, AttnDeltaModel
 cfg_path = hf_hub_download("AntonDziuin/AttnDelta-125M", "config.json")
 wt_path = hf_hub_download("AntonDziuin/AttnDelta-125M", "model.safetensors")
 
-cfg = AttnDeltaConfig.from_dict(json.loads(open(cfg_path, encoding="utf-8").read()))
+with open(cfg_path, encoding="utf-8") as f:
+    cfg = AttnDeltaConfig.from_dict(json.load(f))
 model = AttnDeltaModel(cfg).to(torch.bfloat16).eval()
 load_model(model, wt_path, strict=True)  # exact tied-embedding reload (0 missing/unexpected keys)
+
+prompt = torch.randint(0, cfg.vocab_size, (1, 64))
+with torch.no_grad():
+    logits, cache = model(prompt, use_cache=True)
+    next_tok = logits[:, -1:, :].argmax(dim=-1)
+    for _ in range(16):
+        step_logits, cache = model(next_tok, past_key_values=cache, use_cache=True)
+        next_tok = step_logits[:, -1:, :].argmax(dim=-1)
 ```
 
 ---

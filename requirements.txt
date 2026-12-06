@@ -2,6 +2,7 @@
 torch>=2.4.0
 numpy>=1.26.0
 safetensors>=0.4.0
+huggingface-hub>=0.23.0
 
 # Data preparation, statistical analysis & 300-DPI figures
 scipy>=1.11.0
