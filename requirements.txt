@@ -13,6 +13,8 @@ datasets>=2.20.0
 # Testing
 pytest>=8.0.0
 
-# Optional CUDA fast paths (Linux + NVIDIA GPU; automatic pure-PyTorch fallback on CPU/Windows):
-#   pip install flash-linear-attention
-#   pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"
+# Optional CUDA fast paths used for the 15 reported training runs (Linux + NVIDIA GPU;
+# exact versions verified during the 15-run A100 / RTX PRO 6000 study; automatic
+# pure-PyTorch/Triton fallbacks run on CPU/Windows when absent):
+#   pip install flash-linear-attention==0.6.1
+#   pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"  # tested: 25.9.3

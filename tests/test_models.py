@@ -20,7 +20,13 @@ from attndelta import (
     build_attndelta_arm,
     wsd_lr_scale,
 )
-from attndelta.models.attndelta import sinkhorn_knopp_birkhoff
+from attndelta.models.attndelta import (
+    DepthAttnRead,
+    _ChunkedLMHeadCEFn,
+    _WARNED_FALLBACKS,
+    _warn_once,
+    sinkhorn_knopp_birkhoff,
+)
 from attndelta.triton_kernels import triton_hc_post, triton_hc_pre, triton_wy_chunk_scan
 from attndelta.triton_wy_inv import triton_wy_inv_64
 
@@ -193,3 +199,200 @@ def test_wsd_lr_schedule_bounds() -> None:
     assert wsd_lr_scale(9, 100, 10) == pytest.approx(1.0)
     assert wsd_lr_scale(50, 100, 10) == pytest.approx(1.0)
     assert wsd_lr_scale(100, 100, 10, min_scale=0.02) == pytest.approx(0.02)
+
+
+def _naive_depth_attn_read(read_mod: DepthAttnRead, blocks: list[torch.Tensor]) -> torch.Tensor:
+    """Reference v1.0.1 naive DepthAttnRead (re-stacks and re-norms every block on every read)."""
+    if len(blocks) == 1:
+        return blocks[0]
+    stacked = torch.stack(blocks, dim=0)
+    keys = read_mod.key_norm(stacked)
+    logits = torch.einsum("kbtd,d->kbt", keys.float(), read_mod.query.float()) * read_mod.scale
+    weights = torch.softmax(logits, dim=0).to(stacked.dtype).unsqueeze(-1)
+    return (weights * stacked).sum(dim=0)
+
+
+def test_depth_attn_read_cached_vs_naive_forward_backward_equivalence() -> None:
+    """Verify cached unit-RMS DepthAttnRead matches naive stack+renorm in forward and backward."""
+    torch.manual_seed(2026)
+    d_model = 64
+    B, T, K = 2, 12, 5
+
+    # 1. Module-level forward + backward equivalence with non-trivial learned query & key_norm.weight
+    read_fast = DepthAttnRead(d_model)
+    with torch.no_grad():
+        read_fast.query.normal_(0.0, 0.5)
+        read_fast.key_norm.weight.uniform_(0.5, 1.5)
+
+    read_ref = DepthAttnRead(d_model)
+    read_ref.load_state_dict(read_fast.state_dict())
+
+    blocks_fast = [torch.randn(B, T, d_model, requires_grad=True) for _ in range(K)]
+    blocks_ref = [b.detach().clone().requires_grad_(True) for b in blocks_fast]
+    normed_fast = [DepthAttnRead.unit_rms_norm(b, read_fast.key_norm.eps) for b in blocks_fast]
+
+    out_fast = read_fast(blocks_fast, normed_blocks=normed_fast)
+    out_ref = _naive_depth_attn_read(read_ref, blocks_ref)
+    assert torch.allclose(out_fast, out_ref, atol=1e-6, rtol=1e-5)
+
+    grad_out = torch.randn_like(out_fast)
+    out_fast.backward(grad_out)
+    out_ref.backward(grad_out)
+
+    assert torch.allclose(read_fast.query.grad, read_ref.query.grad, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(read_fast.key_norm.weight.grad, read_ref.key_norm.weight.grad, atol=1e-5, rtol=1e-4)
+    for bf, br in zip(blocks_fast, blocks_ref):
+        assert torch.allclose(bf.grad, br.grad, atol=1e-5, rtol=1e-4)
+
+    # 2. Full-model forward + backward equivalence (cached completed_normed vs naive DepthAttnRead)
+    cfg = _tiny_cfg_for_arm("block_attnres_kda")
+    m_fast = AttnDeltaModel(cfg)
+    with torch.no_grad():
+        for r in list(m_fast.attnres_reads) + [m_fast.attnres_final_read]:
+            r.query.normal_(0.0, 0.3)
+            r.key_norm.weight.uniform_(0.7, 1.3)
+    m_ref = AttnDeltaModel(cfg)
+    m_ref.load_state_dict(m_fast.state_dict())
+
+    x = torch.randint(0, cfg.vocab_size, (2, 24))
+    y = torch.randint(0, cfg.vocab_size, (2, 24))
+
+    # Patch m_ref reads to invoke the naive reference implementation
+    for r in list(m_ref.attnres_reads) + [m_ref.attnres_final_read]:
+        r.forward = (lambda blocks, normed_blocks=None, _r=r: _naive_depth_attn_read(_r, blocks))  # type: ignore[method-assign]
+
+    loss_fast = m_fast.compute_loss(x, y, use_cce=False)
+    loss_ref = m_ref.compute_loss(x, y, use_cce=False)
+    assert torch.allclose(loss_fast, loss_ref, atol=1e-5, rtol=1e-5)
+
+    loss_fast.backward()
+    loss_ref.backward()
+    for (n1, p1), (n2, p2) in zip(m_fast.named_parameters(), m_ref.named_parameters()):
+        assert n1 == n2
+        if p1.grad is None:
+            assert p2.grad is None
+        else:
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-4), f"Grad mismatch on {n1}"
+
+
+def test_gradcheck_chunked_lm_head_ce_fp64() -> None:
+    """Exact FP64 finite-difference gradcheck for custom _ChunkedLMHeadCEFn autograd."""
+    torch.manual_seed(17)
+    B, T, D, V = 2, 5, 6, 11
+    hidden = torch.randn(B, T, D, dtype=torch.float64, requires_grad=True)
+    weight = torch.randn(V, D, dtype=torch.float64, requires_grad=True)
+    targets = torch.randint(0, V, (B, T), dtype=torch.long)
+    targets[0, 2] = -100  # verify ignore_index masking in both forward & backward
+    targets[1, 4] = -100
+
+    assert torch.autograd.gradcheck(
+        lambda h, w: _ChunkedLMHeadCEFn.apply(h, w, targets, -100, 3),
+        (hidden, weight),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+def test_gradcheck_depth_attn_read_and_sinkhorn_fp64() -> None:
+    """Exact FP64 finite-difference gradcheck for cached DepthAttnRead and Sinkhorn-Knopp."""
+    torch.manual_seed(31)
+    read = DepthAttnRead(8).double()
+    with torch.no_grad():
+        read.query.normal_(0.0, 0.4)
+        read.key_norm.weight.uniform_(0.6, 1.4)
+
+    b0 = torch.randn(1, 3, 8, dtype=torch.float64, requires_grad=True)
+    b1 = torch.randn(1, 3, 8, dtype=torch.float64, requires_grad=True)
+    b2 = torch.randn(1, 3, 8, dtype=torch.float64, requires_grad=True)
+
+    def _read_fn(x0, x1, x2, q, kw):
+        read.query.data.copy_(q.detach())
+        # Functional check using cached unit_rms_norm
+        eps = read.key_norm.eps
+        nb = [DepthAttnRead.unit_rms_norm(t, eps) for t in (x0, x1, x2)]
+        eff_q = (kw * q) * read.scale
+        logits = torch.stack([torch.matmul(n, eff_q) for n in nb], dim=0)
+        w = torch.softmax(logits, dim=0)
+        return w[0].unsqueeze(-1) * x0 + w[1].unsqueeze(-1) * x1 + w[2].unsqueeze(-1) * x2
+
+    q_in = read.query.detach().clone().requires_grad_(True)
+    kw_in = read.key_norm.weight.detach().clone().requires_grad_(True)
+    assert torch.autograd.gradcheck(_read_fn, (b0, b1, b2, q_in, kw_in), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+    # Also gradcheck DepthAttnRead.forward directly w.r.t. block inputs
+    assert torch.autograd.gradcheck(
+        lambda x0, x1, x2: read(
+            [x0, x1, x2],
+            normed_blocks=[DepthAttnRead.unit_rms_norm(t, read.key_norm.eps) for t in (x0, x1, x2)],
+        ),
+        (b0, b1, b2),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+    # Sinkhorn-Knopp Birkhoff projection FP64 gradcheck
+    mhc_logits = torch.randn(1, 2, 4, 4, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda z: sinkhorn_knopp_birkhoff(z, n_iters=6, eps=1e-9),
+        (mhc_logits,),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+def test_generate_greedy_sampling_and_eos_stopping() -> None:
+    """Verify AttnDeltaModel.generate() greedy parity vs uncached forward, top-p sampling & EOS stop."""
+    torch.manual_seed(55)
+    cfg = _tiny_cfg_for_arm("block_attnres_kda")
+    model = AttnDeltaModel(cfg).eval()
+    prompt = torch.randint(0, cfg.vocab_size, (2, 12))
+
+    # 1. max_new_tokens=0 returns prompt clone
+    out0 = model.generate(prompt, max_new_tokens=0)
+    assert torch.equal(out0, prompt)
+
+    # 2. Greedy cached generate matches uncached full-recompute greedy step-by-step
+    out_greedy = model.generate(prompt, max_new_tokens=6, do_sample=False)
+    assert out_greedy.shape == (2, 18)
+    ref_seq = prompt.clone()
+    with torch.no_grad():
+        for _ in range(6):
+            logits = model(ref_seq)
+            nxt = logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            ref_seq = torch.cat([ref_seq, nxt], dim=1)
+    assert torch.equal(out_greedy, ref_seq)
+
+    # 3. Seeded temperature + top-p + top-k sampling is deterministic and valid
+    g1 = torch.Generator().manual_seed(777)
+    g2 = torch.Generator().manual_seed(777)
+    s1 = model.generate(prompt, max_new_tokens=5, do_sample=True, temperature=0.8, top_p=0.9, top_k=32, generator=g1)
+    s2 = model.generate(prompt, max_new_tokens=5, do_sample=True, temperature=0.8, top_p=0.9, top_k=32, generator=g2)
+    assert torch.equal(s1, s2)
+    assert s1.shape == (2, 17)
+    assert (s1 >= 0).all() and (s1 < cfg.vocab_size).all()
+
+    # 4. EOS early stopping: force EOS token to be argmax at first step
+    eos_id = int(out_greedy[0, 12].item())
+    single_out = model.generate(prompt[:1], max_new_tokens=6, do_sample=False, eos_token_id=eos_id)
+    assert single_out.shape == (1, 13) and int(single_out[0, -1].item()) == eos_id
+
+
+def test_fallback_warn_once_emits_single_runtime_warning() -> None:
+    """Verify _warn_once emits RuntimeWarning exactly once per fallback key."""
+    import warnings
+
+    key = "_unit_test_fallback_key"
+    _WARNED_FALLBACKS.discard(key)
+    try:
+        with pytest.warns(RuntimeWarning, match="test fallback warning"):
+            _warn_once(key, "test fallback warning")
+        # Second call with same key must NOT warn again
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            _warn_once(key, "test fallback warning")
+        assert len(rec) == 0
+    finally:
+        _WARNED_FALLBACKS.discard(key)

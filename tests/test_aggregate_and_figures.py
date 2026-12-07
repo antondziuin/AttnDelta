@@ -108,19 +108,32 @@ def test_aggregate_3seed_complete_and_paired_stats(tmp_path: Path) -> None:
     assert ba["val_ppl"]["2048"]["mean"] == pytest.approx(np.mean([33.00, 32.78, 33.18]), abs=1e-3)
     assert ba["val_ppl"]["2048"]["std"] > 0.0
 
-    # Paired t-test & Wilcoxon check (block_attnres_kda vs e0_baseline)
+    # Paired t-test, 95% CI, Holm-Bonferroni & Wilcoxon check (block_attnres_kda vs e0_baseline)
     comp = agg["paired_tests"]["block_attnres_kda__vs__e0_baseline"]
     assert comp["n_shared"] == 3
     p2k = comp["by_length"]["2048"]["val_ppl"]
     assert p2k["mean_diff"] < -1.5
     assert p2k["a_better_count"] == 3
     assert p2k["t_pvalue"] is not None and p2k["t_pvalue"] < 0.01
+    assert p2k["ci95_low"] < p2k["mean_diff"] < p2k["ci95_high"] < 0.0
+    assert p2k["t_pvalue_holm_30"] is not None and p2k["t_pvalue_holm_30"] >= p2k["t_pvalue"]
+    assert p2k["t_pvalue_holm_all"] is not None and p2k["t_pvalue_holm_all"] >= p2k["t_pvalue_holm_30"]
     assert p2k["wilcoxon_pvalue"] == pytest.approx(0.25, abs=1e-6)
     assert p2k["cohen_dz"] is not None and p2k["cohen_dz"] < -10.0
+    assert agg["holm_bonferroni"]["headline_30"]["n_tests"] == 30
+    assert agg["holm_bonferroni"]["all_45"]["n_tests"] == 45
+
+    # Direct unit test of step-down Holm-Bonferroni monotonicity
+    hb = agg_mod.apply_holm_bonferroni({"a": 0.001, "b": 0.01, "c": 0.04, "d": 0.5})
+    assert hb["a"] == pytest.approx(0.004, abs=1e-6)
+    assert hb["b"] == pytest.approx(0.030, abs=1e-6)
+    assert hb["c"] == pytest.approx(0.080, abs=1e-6)
+    assert hb["d"] == pytest.approx(0.500, abs=1e-6)
 
     # Markdown table rendering
     md = agg_mod.render_markdown_tables(agg)
     assert "COMPLETE (15/15 runs)" in md
+    assert "Holm-Bonferroni" in md
     assert "block_attnres_kda" in md
     assert "e0_baseline" in md
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "attndelta"
-version = "1.0.1"
-description = "AttnDelta: Hybrid 3:1 Complex Kimi Delta Attention + Global RNoPE Gated Attention with Block Attention Residuals and PolarExpress-NorMuon"
+version = "1.0.2"
+description = "AttnDelta: Hybrid 3:1 Polar Complex KDA + Global RNoPE Gated Attention with Block Attention Residuals and PolarExpress-NorMuon"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Anton Dziuin" }]
@@ -41,3 +41,6 @@ include = ["attndelta*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "gpu: CUDA / BF16 GPU tests (skip on CPU-only environments with -m 'not gpu')",
+]

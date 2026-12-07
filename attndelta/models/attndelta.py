@@ -3,21 +3,29 @@ AttnDelta Modular Architecture (`attndelta.models.attndelta`).
 
 Combines:
   1. 3:1 Hybrid Sequence Mixers:
-     - Complex Kimi Delta Attention (CKDA, arXiv:2510.26692 / arXiv:2609.24797):
-       channel-wise decay alpha_t + data-dependent 2D phase rotations R(theta_t) +
-       Householder reflection gate beta_t in (0, 2), with automatic `fla` Triton
-       fast path (algebraic cumulative-phase gauge reduction), fused Triton WY
-       chunkwise inversion (`triton_wy_inv_64`) fallback, and O(1) incremental
-       decode state (`use_cache=True`).
+     - Polar Complex KDA Variant (inspired by KDA / Complex KDA, arXiv:2510.26692 /
+       arXiv:2609.24797): strictly positive bounded channel-wise decay
+       alpha_t in (exp(-max_neg_log_alpha), 1) ~= (0.301, 1.0) + data-dependent 2D
+       polar phase rotations R(theta_t), theta_t in (-pi, pi) + Householder reflection
+       gate beta_t in (0, 2) (contrasted with arXiv:2609.24797's signed real
+       alpha in [-1, 1]), with automatic `fla` Triton fast path (algebraic
+       cumulative-phase gauge reduction), fused Triton WY chunkwise inversion
+       (`triton_wy_inv_64`) fallback, and O(1)-memory incremental decode state
+       on the 9/12 KDA layers (`use_cache=True`).
      - Global RNoPE + Qwen Gated Attention (`attn_mode="rnope_gated"`,
-       arXiv:2501.18795, arXiv:2505.06708) via FlashAttention `is_causal=True`
-       (zero dense [T, T] mask) or compiled `flex_attention` SWA (`swa_flex`),
-       with per-head QK-Norm, optional SATFormer V_0 value residual, and
-       zero-memory MuonClip QK-Clip max-logit tracking.
+       arXiv:2501.18795, arXiv:2505.06708) on 3/12 layers (indices 3, 7, 11) via
+       FlashAttention `is_causal=True` (zero dense [T, T] mask; linear O(T) KV
+       cache during decode — 75% KV-cache reduction overall) or compiled
+       `flex_attention` SWA (`swa_flex`), with per-head QK-Norm, optional SATFormer
+       V_0 value residual, and zero-memory MuonClip QK-Clip max-logit tracking.
   2. Residual Topologies (`residual_mode`):
      - `block_attnres`: Kimi Block Attention Residuals (arXiv:2603.15031, N=8 blocks)
-     - `mhc`: Identity-initialized DeepSeek Sinkhorn mHC (arXiv:2512.24880, m=4)
-     - `static_4hc`: Static 4-stream Hyper-Connections (`dynamic=False`, m=4)
+       with cached per-block unit-RMS keys (no redundant stack/re-norm per read).
+     - `mhc`: DeepSeek Sinkhorn-Knopp mHC (arXiv:2512.24880, m=4; note default
+       `mhc_static_diag_init=1.5` gives Sinkhorn diag ~= 0.599 / off-diag ~= 0.134
+       at init — inter-stream contraction ~0.47x/sublayer; near-identity requires ~6.0).
+     - `static_4hc`: Static 4-stream Hyper-Connections (`dynamic=False`, m=4,
+       uniform `static_alpha=1/m` init rather than arXiv:2409.19606's one-hot e_{k mod n}).
      - `dyn_4hc`: Dynamic 4-stream Hyper-Connections (`dynamic=True`, m=4)
      - `standard`: Single-stream pre-norm residual (`m=1`)
      - Optional Canon-C causal depthwise conv (`k=4`) before FFN with rolling decode cache.
@@ -29,8 +37,9 @@ Combines:
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.nn as nn
@@ -73,6 +82,14 @@ except Exception:
     _HAS_FLEX_ATTN = False
 
 _COMPILED_FLEX_ATTN: Optional[Callable] = None
+_WARNED_FALLBACKS: Set[str] = set()
+
+
+def _warn_once(key: str, msg: str) -> None:
+    """Emit a RuntimeWarning at most once per process for optional fast-path fallbacks."""
+    if key not in _WARNED_FALLBACKS:
+        _WARNED_FALLBACKS.add(key)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
 
 def _get_flex_attention() -> Optional[Callable]:
@@ -111,7 +128,7 @@ class AttnDeltaConfig:
     kda_chunk_size: int = 64
     kda_short_conv: bool = True
     kda_low_rank_gate: int = 64
-    kda_max_neg_log_alpha: float = 1.2
+    kda_max_neg_log_alpha: float = 1.2  # bounds decay alpha_t in (exp(-1.2), 1) ~= (0.301, 1.0)
     kda_use_fla: bool = True
 
     # Attention layer options: "rnope_gated" | "swa_flex"
@@ -128,6 +145,7 @@ class AttnDeltaConfig:
     attnres_num_blocks: int = 8
     num_streams: int = 4
     mhc_sinkhorn_iters: int = 10
+    # Kept 1.5 for v1.0.x checkpoint compatibility: after Sinkhorn-Knopp yields diag ~= 0.599 / off-diag ~= 0.134 (~0.47x contraction/sublayer; near-identity needs ~6.0)
     mhc_static_diag_init: float = 1.5
     use_triton: bool = True
 
@@ -161,7 +179,8 @@ class AttnDeltaConfig:
 
 
 class AttnDeltaCache:
-    """O(1)-state incremental decode cache for KDA/CKDA, Attention KV, Canon-C, and SAT V_0."""
+    """Hybrid incremental decode cache: O(1) KDA state + k=4 conv buffers on 9/12 KDA layers,
+    and linear O(T) KV cache on the 3/12 global RNoPE attention layers (75% KV reduction)."""
 
     def __init__(self, n_layers: int):
         self.n_layers = n_layers
@@ -192,8 +211,9 @@ class _ChunkedLMHeadCEFn(torch.autograd.Function):
         N = h_flat.size(0)
         w_cast = weight.to(h_flat.dtype)
 
-        ce_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        valid_count = torch.zeros((), device=hidden.device, dtype=torch.float32)
+        acc_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+        ce_sum = torch.zeros((), device=hidden.device, dtype=acc_dtype)
+        valid_count = torch.zeros((), device=hidden.device, dtype=acc_dtype)
 
         with torch.no_grad():
             for i in range(0, N, chunk_size):
@@ -202,12 +222,12 @@ class _ChunkedLMHeadCEFn(torch.autograd.Function):
                 valid = yc != ignore_index
                 if not valid.any():
                     continue
-                logits = F.linear(hc, w_cast).float()
+                logits = F.linear(hc, w_cast).to(acc_dtype)
                 lse = torch.logsumexp(logits, dim=-1)
                 yc_safe = yc.clamp(min=0)
                 tgt = logits.gather(-1, yc_safe.unsqueeze(-1)).squeeze(-1)
-                ce_sum += ((lse - tgt) * valid.float()).sum()
-                valid_count += valid.float().sum()
+                ce_sum += ((lse - tgt) * valid.to(acc_dtype)).sum()
+                valid_count += valid.to(acc_dtype).sum()
 
         denom = valid_count.clamp(min=1.0)
         loss = ce_sum / denom
@@ -227,10 +247,11 @@ class _ChunkedLMHeadCEFn(torch.autograd.Function):
         h_flat = hidden.reshape(-1, D)
         y_flat = targets.reshape(-1)
         N = h_flat.size(0)
-        scale = grad_out.float() / denom
+        acc_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+        scale = grad_out.to(acc_dtype) / denom
 
         dh_flat = torch.zeros_like(h_flat)
-        dw_acc = torch.zeros_like(weight, dtype=torch.float32)
+        dw_acc = torch.zeros_like(weight, dtype=acc_dtype)
         w_cast = weight.to(h_flat.dtype)
 
         for i in range(0, N, chunk_size):
@@ -239,18 +260,18 @@ class _ChunkedLMHeadCEFn(torch.autograd.Function):
             valid = yc != ignore_index
             if not valid.any():
                 continue
-            logits = F.linear(hc, w_cast).float()
+            logits = F.linear(hc, w_cast).to(acc_dtype)
             probs = torch.softmax(logits, dim=-1)
             yc_safe = yc.clamp(min=0)
             probs.scatter_add_(
                 -1,
                 yc_safe.unsqueeze(-1),
-                torch.full((hc.size(0), 1), -1.0, device=logits.device, dtype=torch.float32),
+                torch.full((hc.size(0), 1), -1.0, device=logits.device, dtype=acc_dtype),
             )
-            probs.mul_(valid.float().unsqueeze(-1) * scale)
+            probs.mul_(valid.to(acc_dtype).unsqueeze(-1) * scale)
             dl_cast = probs.to(h_flat.dtype)
             dh_flat[i : i + chunk_size] = torch.matmul(dl_cast, w_cast)
-            dw_acc.addmm_(dl_cast.float().t(), hc.float())
+            dw_acc.addmm_(dl_cast.to(acc_dtype).t(), hc.to(acc_dtype))
 
         return dh_flat.view(orig_shape), dw_acc.to(weight.dtype), None, None, None
 
@@ -282,8 +303,11 @@ def compute_efficient_ce_loss(
                     reduction="mean",
                 )
                 return loss, "apple_cce"
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_once(
+                    "apple_cce_fallback",
+                    f"Apple cut_cross_entropy failed ({type(exc).__name__}: {exc}); falling back to exact chunked_ce.",
+                )
     loss = _ChunkedLMHeadCEFn.apply(hidden, lm_head_weight, targets, ignore_index, chunk_size)
     return loss, "chunked_ce"
 
@@ -574,10 +598,13 @@ if _HAS_TRITON:
 
 class KDAMixer(nn.Module):
     """
-    Kimi Delta Attention (KDA) & Complex KDA (CKDA) Sequence Mixer.
+    Polar Complex KDA Variant (inspired by KDA / Complex KDA, arXiv:2510.26692 / arXiv:2609.24797).
 
-    Per-token recurrence (head state S_t in R^{d_h x d_h}):
+    Per-token recurrence (head state S_t in R^{d_h x d_h}, O(1) memory per KDA layer):
         M_t = Diag(alpha_t) * R(theta_t)     (R(theta_t) = I when use_complex_kda=False)
+        alpha_t = exp(-max_neg_log_alpha * sigmoid(-alpha_raw)) in (exp(-1.2), 1) ~= (0.301, 1.0)
+        theta_t = pi * tanh(theta_raw) in (-pi, pi)^{d_h/2}  (2D polar complex phase rotation;
+            contrasted with arXiv:2609.24797's signed real eigenvalue alpha in [-1, 1])
         u_t = beta_t * (v_t - S_{t-1} M_t k_t),     beta_t in (0, 2)
         S_t = S_{t-1} M_t + u_t k_t^T
         y_t = S_t q_t
@@ -901,7 +928,11 @@ class KDAMixer(nn.Module):
                 else:
                     S_final = None
                 self._last_kda_backend = "fla_chunk_kda"
-            except Exception:
+            except Exception as exc:
+                _warn_once(
+                    "fla_chunk_kda_fallback",
+                    f"fla.ops.kda.chunk_kda failed ({type(exc).__name__}: {exc}); falling back to WY/recurrent path.",
+                )
                 Y = None
 
         if Y is None:
@@ -1121,10 +1152,18 @@ class GlobalRNoPEGatedAttention(nn.Module):
 
 
 # ==============================================================================
-# 5. Residual Topologies: Block AttnRes & Calibrated DeepSeek Sinkhorn mHC / HC
+# 5. Residual Topologies: Block AttnRes & Sinkhorn mHC / Static 4-HC
 # ==============================================================================
 class DepthAttnRead(nn.Module):
-    """Block Attention Residuals depth-wise attention reader (arXiv:2603.15031)."""
+    """Block Attention Residuals depth-wise attention reader (arXiv:2603.15031).
+
+    Exploits the exact algebraic identity:
+        <RMSNorm_i(b_k), q_i> = <unit_rms(b_k) * gamma_i, q_i> = <unit_rms(b_k), gamma_i * q_i>
+    so each completed block's unit-RMS tensor `unit_rms(b_k)` can be computed ONCE when
+    the block closes and reused across all downstream reads without materializing [K, B, T, D]
+    stacks or re-normalizing completed blocks on every sublayer read. Parameter names
+    (`key_norm.weight`, `query`) remain 100% checkpoint-compatible with v1.0.x weights.
+    """
 
     def __init__(self, d_model: int):
         super().__init__()
@@ -1132,19 +1171,36 @@ class DepthAttnRead(nn.Module):
         self.query = nn.Parameter(torch.zeros(d_model))
         self.scale = d_model ** -0.5
 
-    def forward(self, blocks: List[torch.Tensor]) -> torch.Tensor:
+    @staticmethod
+    def unit_rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        """Parameter-free unit RMS normalization (identical to RMSNorm with weight=1)."""
+        return F.rms_norm(x, (x.shape[-1],), None, eps)
+
+    def forward(
+        self,
+        blocks: List[torch.Tensor],
+        normed_blocks: Optional[List[torch.Tensor]] = None,
+    ) -> torch.Tensor:
         if len(blocks) == 1:
             return blocks[0]
-        stacked = torch.stack(blocks, dim=0)  # [K, B, T, D]
-        keys = self.key_norm(stacked)
-        logits = torch.einsum("kbtd,d->kbt", keys.float(), self.query.float()) * self.scale
-        weights = F.softmax(logits, dim=0).to(stacked.dtype).unsqueeze(-1)
-        return (weights * stacked).sum(dim=0)
+        acc_dtype = torch.float64 if blocks[0].dtype == torch.float64 else torch.float32
+        eff_q = (self.key_norm.weight.to(acc_dtype) * self.query.to(acc_dtype)) * self.scale
+        if normed_blocks is None:
+            eps = self.key_norm.eps
+            normed_blocks = [self.unit_rms_norm(b, eps) for b in blocks]
+        # Only stack tiny [K, B, T] scalar logits — never materialize [K, B, T, D]
+        logits = torch.stack([torch.matmul(nb.to(acc_dtype), eff_q) for nb in normed_blocks], dim=0)
+        weights = F.softmax(logits, dim=0).to(blocks[0].dtype)
+        out = weights[0].unsqueeze(-1) * blocks[0]
+        for k in range(1, len(blocks)):
+            out = out + weights[k].unsqueeze(-1) * blocks[k]
+        return out
 
 
 def sinkhorn_knopp_birkhoff(logits: torch.Tensor, n_iters: int = 10, eps: float = 1e-6) -> torch.Tensor:
     """Projects [..., m, m] onto Birkhoff doubly-stochastic manifold (||A||_2 <= 1)."""
-    z = logits.float()
+    acc_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+    z = logits.to(acc_dtype)
     z = z - z.amax(dim=-1, keepdim=True)
     M = torch.exp(z.clamp(min=-20.0, max=0.0))
     for _ in range(n_iters):
@@ -1154,7 +1210,17 @@ def sinkhorn_knopp_birkhoff(logits: torch.Tensor, n_iters: int = 10, eps: float 
 
 
 class HyperConnectionGate(nn.Module):
-    """Unified 4-stream HC / Identity-initialized Sinkhorn mHC router."""
+    """Unified 4-stream Static/Dynamic HC & Sinkhorn-Knopp mHC residual router.
+
+    Initialization notes (preserved verbatim for v1.0.x checkpoint compatibility):
+      - `mhc`: `static_A = I_m * static_diag_init` (default `1.5`) projected via Sinkhorn-Knopp
+        starts with `diag = e^1.5 / (e^1.5 + 3) ~= 0.599`, `off-diag = 1 / (e^1.5 + 3) ~= 0.134`
+        (inter-stream contraction `~0.47x` per sublayer, NOT near-identity; near-identity
+        `diag > 0.99` through exp + Sinkhorn requires `static_diag_init ~= 6.0`).
+      - `static_4hc`: uses uniform `static_alpha = 1/m` across all `m` streams (with `static_A = I_m`,
+        `static_beta = 1_m`), differing from the original Hyper-Connections paper's one-hot
+        `e_{k mod n}` initialization (arXiv:2409.19606).
+    """
 
     def __init__(
         self,
@@ -1408,7 +1474,9 @@ class AttnDeltaModel(nn.Module):
 
         if self.residual_mode == "block_attnres":
             assert self.attnres_reads is not None and self.attnres_final_read is not None
+            norm_eps = self.attnres_final_read.key_norm.eps
             completed_blocks: List[torch.Tensor] = [x]
+            completed_normed: List[torch.Tensor] = [DepthAttnRead.unit_rms_norm(x, norm_eps)]
             partial: Optional[torch.Tensor] = None
             sub_idx = 0
             b_size = self.attnres_block_size
@@ -1416,26 +1484,43 @@ class AttnDeltaModel(nn.Module):
             for i, blk in enumerate(self.blocks):
                 lcache = past_key_values.get_layer(i) if past_key_values is not None else None
 
-                cands = completed_blocks + ([partial] if partial is not None else [])
-                h_in = self.attnres_reads[sub_idx](cands)
+                if partial is not None:
+                    cands = completed_blocks + [partial]
+                    cands_normed = completed_normed + [DepthAttnRead.unit_rms_norm(partial, norm_eps)]
+                else:
+                    cands = completed_blocks
+                    cands_normed = completed_normed
+                h_in = self.attnres_reads[sub_idx](cands, normed_blocks=cands_normed)
                 y_mix = blk.mixer_subblock(h_in, layer_cache=lcache, use_cache=use_cache, past_len=past_len, v0_box=v0_box)
                 partial = y_mix if partial is None else (partial + y_mix)
                 sub_idx += 1
                 if (sub_idx % b_size) == 0:
                     completed_blocks.append(partial)
+                    completed_normed.append(DepthAttnRead.unit_rms_norm(partial, norm_eps))
                     partial = None
 
-                cands = completed_blocks + ([partial] if partial is not None else [])
-                h_in = self.attnres_reads[sub_idx](cands)
+                if partial is not None:
+                    cands = completed_blocks + [partial]
+                    cands_normed = completed_normed + [DepthAttnRead.unit_rms_norm(partial, norm_eps)]
+                else:
+                    cands = completed_blocks
+                    cands_normed = completed_normed
+                h_in = self.attnres_reads[sub_idx](cands, normed_blocks=cands_normed)
                 y_ffn = blk.ffn_subblock(h_in, layer_cache=lcache, use_cache=use_cache)
                 partial = y_ffn if partial is None else (partial + y_ffn)
                 sub_idx += 1
                 if (sub_idx % b_size) == 0:
                     completed_blocks.append(partial)
+                    completed_normed.append(DepthAttnRead.unit_rms_norm(partial, norm_eps))
                     partial = None
 
-            final_cands = completed_blocks + ([partial] if partial is not None else [])
-            h_out = self.attnres_final_read(final_cands)
+            if partial is not None:
+                final_cands = completed_blocks + [partial]
+                final_normed = completed_normed + [DepthAttnRead.unit_rms_norm(partial, norm_eps)]
+            else:
+                final_cands = completed_blocks
+                final_normed = completed_normed
+            h_out = self.attnres_final_read(final_cands, normed_blocks=final_normed)
 
         elif self.residual_mode in ("mhc", "static_4hc", "dyn_4hc"):
             assert self.hc_attn_gates is not None and self.hc_ffn_gates is not None
@@ -1478,6 +1563,80 @@ class AttnDeltaModel(nn.Module):
             return (hidden, cache) if use_cache else hidden
         logits = self.lm_head(hidden)
         return (logits, cache) if use_cache else logits
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 64,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        do_sample: bool = False,
+        eos_token_id: Optional[int] = None,
+        generator: Optional[torch.Generator] = None,
+    ) -> torch.Tensor:
+        """Autoregressive text generation using the hybrid KDA-state + attention KV cache.
+
+        Supports deterministic greedy decoding (`do_sample=False` or `temperature <= 0`) and
+        stochastic sampling with temperature, top-k, and top-p (nucleus) filtering.
+        """
+        if input_ids.ndim != 2 or input_ids.size(1) < 1:
+            raise ValueError(f"input_ids must have shape [B, T >= 1], got {tuple(input_ids.shape)}")
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+        if max_new_tokens == 0:
+            return input_ids.clone()
+        if top_p <= 0.0 or top_p > 1.0:
+            raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+        if top_k < 0:
+            raise ValueError(f"top_k must be >= 0, got {top_k}")
+
+        was_training = self.training
+        self.eval()
+        try:
+            B = input_ids.size(0)
+            generated = input_ids
+            logits, cache = self(input_ids, use_cache=True)
+            finished = torch.zeros(B, dtype=torch.bool, device=input_ids.device)
+
+            for step in range(max_new_tokens):
+                next_logits = logits[:, -1, :].float()
+                if (not do_sample) or (temperature <= 0.0):
+                    next_tok = next_logits.argmax(dim=-1, keepdim=True)
+                else:
+                    scaled = next_logits / float(temperature)
+                    if top_k > 0 and top_k < scaled.size(-1):
+                        kth_vals = torch.topk(scaled, top_k, dim=-1).values[:, -1:]
+                        scaled = scaled.masked_fill(scaled < kth_vals, float("-inf"))
+                    if top_p < 1.0:
+                        sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+                        sorted_probs = F.softmax(sorted_logits, dim=-1)
+                        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+                        remove_mask = (cum_probs - sorted_probs) > float(top_p)
+                        remove_mask[:, 0] = False
+                        sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
+                        scaled = torch.empty_like(scaled).scatter_(-1, sorted_idx, sorted_logits)
+                    probs = F.softmax(scaled, dim=-1)
+                    next_tok = torch.multinomial(probs, num_samples=1, generator=generator)
+
+                if eos_token_id is not None:
+                    next_tok = torch.where(
+                        finished.unsqueeze(-1),
+                        torch.full_like(next_tok, int(eos_token_id)),
+                        next_tok,
+                    )
+                    finished = finished | (next_tok.squeeze(-1) == int(eos_token_id))
+
+                generated = torch.cat([generated, next_tok], dim=1)
+                if eos_token_id is not None and bool(finished.all().item()):
+                    break
+                if step + 1 < max_new_tokens:
+                    logits, cache = self(next_tok, past_key_values=cache, use_cache=True)
+            return generated
+        finally:
+            if was_training:
+                self.train()
 
     def compute_loss(
         self,

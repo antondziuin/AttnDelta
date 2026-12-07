@@ -413,12 +413,22 @@ def run_single_arm(args: argparse.Namespace, arm: str, seed: int) -> Dict[str, A
     primary_ppl = ppl_res["lengths"][primary_L]["ppl"]
     train_kda_backend = history[-1].get("kda_backend", "unknown") if history else "unknown"
 
+    def _pkg_ver(pkg_name: str) -> Optional[str]:
+        try:
+            from importlib.metadata import version as _dist_version
+            return _dist_version(pkg_name)
+        except Exception:
+            return None
+
     summary: Dict[str, Any] = {
         "status": "done",
         "arm": arm,
         "seed": seed,
         "scale": args.scale,
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
+        "torch_version": torch.__version__,
+        "fla_version": _pkg_ver("flash-linear-attention"),
+        "cce_version": _pkg_ver("cut-cross-entropy"),
         "cfg": cfg.to_dict(),
         "params": pcounts,
         "optimizer_routing": routing_info,

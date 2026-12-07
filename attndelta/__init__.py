@@ -3,7 +3,7 @@ AttnDelta: Hybrid 3:1 Complex Kimi Delta Attention + Global RNoPE Gated Attentio
 with Block Attention Residuals (Block-AttnRes) and PolarExpress-NorMuon.
 """
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 from .eval_longctx import MemmapTokenStream, bench_cache_parity_and_decode, eval_fixed_span_context_ppl
 from .models import (

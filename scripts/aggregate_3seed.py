@@ -66,6 +66,32 @@ PAIRWISE_COMPARISONS: Tuple[Tuple[str, str], ...] = (
     ("f3_kda_rnope", "e0_baseline"),
 )
 
+# 6 headline comparisons reported in README Table B (6 x 5 lengths = 30 tests)
+HEADLINE_COMPARISONS: Tuple[Tuple[str, str], ...] = (
+    ("block_attnres_kda", "e0_baseline"),
+    ("block_attnres_kda", "f3_kda_rnope"),
+    ("block_attnres_kda", "mhc_kda"),
+    ("block_attnres_kda", "static4hc_kda"),
+    ("static4hc_kda", "f3_kda_rnope"),
+    ("mhc_kda", "f3_kda_rnope"),
+)
+
+
+def apply_holm_bonferroni(pvals: Dict[str, Optional[float]]) -> Dict[str, Optional[float]]:
+    """Compute step-down Holm-Bonferroni adjusted p-values across a family of tests."""
+    valid = [(k, float(v)) for k, v in pvals.items() if v is not None and math.isfinite(float(v))]
+    m = len(valid)
+    adjusted: Dict[str, Optional[float]] = {k: None for k in pvals}
+    if m == 0:
+        return adjusted
+    valid.sort(key=lambda kv: kv[1])
+    running_max = 0.0
+    for rank, (k, p) in enumerate(valid):
+        adj = min(1.0, p * (m - rank))
+        running_max = max(running_max, adj)
+        adjusted[k] = round(running_max, 6)
+    return adjusted
+
 
 def _mean_std(values: Sequence[float]) -> Dict[str, Optional[float]]:
     arr = np.asarray(values, dtype=np.float64)
@@ -98,6 +124,8 @@ def _paired_stats(a_vals: Sequence[float], b_vals: Sequence[float]) -> Dict[str,
             "n_paired": 0,
             "mean_diff": None,
             "std_diff": None,
+            "ci95_low": None,
+            "ci95_high": None,
             "cohen_dz": None,
             "t_stat": None,
             "t_pvalue": None,
@@ -115,9 +143,15 @@ def _paired_stats(a_vals: Sequence[float], b_vals: Sequence[float]) -> Dict[str,
     t_pval: Optional[float] = None
     w_stat: Optional[float] = None
     w_pval: Optional[float] = None
+    ci95_low: Optional[float] = None
+    ci95_high: Optional[float] = None
 
     if n >= 2:
+        se = std_d / math.sqrt(n)
         if HAS_SCIPY and scipy_stats is not None:
+            t_crit = float(scipy_stats.t.ppf(0.975, df=n - 1))
+            ci95_low = mean_d - t_crit * se
+            ci95_high = mean_d + t_crit * se
             if std_d > 1e-12:
                 res_t = scipy_stats.ttest_rel(a, b, alternative="two-sided")
                 t_stat = float(res_t.statistic) if math.isfinite(float(res_t.statistic)) else None
@@ -138,13 +172,20 @@ def _paired_stats(a_vals: Sequence[float], b_vals: Sequence[float]) -> Dict[str,
             else:
                 w_stat = 0.0
                 w_pval = 1.0
-        elif std_d > 1e-12:
-            t_stat = float(mean_d / (std_d / math.sqrt(n)))
+        else:
+            if n == 3:
+                t_crit = 4.302652729911275
+                ci95_low = mean_d - t_crit * se
+                ci95_high = mean_d + t_crit * se
+            if std_d > 1e-12:
+                t_stat = float(mean_d / se)
 
     return {
         "n_paired": n,
         "mean_diff": round(mean_d, 5),
         "std_diff": round(std_d, 5),
+        "ci95_low": round(ci95_low, 5) if ci95_low is not None else None,
+        "ci95_high": round(ci95_high, 5) if ci95_high is not None else None,
         "cohen_dz": round(cohen_dz, 4) if cohen_dz is not None else None,
         "t_stat": round(t_stat, 4) if (t_stat is not None and math.isfinite(t_stat)) else None,
         "t_pvalue": round(t_pval, 6) if t_pval is not None else None,
@@ -272,6 +313,40 @@ def aggregate_3seed(
             "by_length": by_len,
         }
 
+    # Holm-Bonferroni multiple-testing correction across:
+    # (1) 30 headline paired tests (6 headline README comparisons x 5 lengths)
+    # (2) all 45 paired tests (9 pairwise comparisons x 5 lengths)
+    headline_keys = {f"{a}__vs__{b}" for a, b in HEADLINE_COMPARISONS}
+    raw_p_30: Dict[str, Optional[float]] = {}
+    raw_p_all: Dict[str, Optional[float]] = {}
+    for comp_key, comp in paired_tests.items():
+        for L in lengths:
+            tid = f"{comp_key}@{L}"
+            pv = comp["by_length"][str(L)]["val_ppl"]["t_pvalue"]
+            raw_p_all[tid] = pv
+            if comp_key in headline_keys:
+                raw_p_30[tid] = pv
+
+    holm_30 = apply_holm_bonferroni(raw_p_30)
+    holm_all = apply_holm_bonferroni(raw_p_all)
+
+    for comp_key, comp in paired_tests.items():
+        for L in lengths:
+            tid = f"{comp_key}@{L}"
+            entry = comp["by_length"][str(L)]["val_ppl"]
+            entry["t_pvalue_holm_all"] = holm_all.get(tid)
+            if comp_key in headline_keys:
+                entry["t_pvalue_holm_30"] = holm_30.get(tid)
+
+    surv_30 = sorted(
+        [(k, raw_p_30[k], v) for k, v in holm_30.items() if v is not None and v < 0.05],
+        key=lambda x: x[2],
+    )
+    surv_all = sorted(
+        [(k, raw_p_all[k], v) for k, v in holm_all.items() if v is not None and v < 0.05],
+        key=lambda x: x[2],
+    )
+
     return {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "expected_arms": list(ARM_ORDER),
@@ -282,10 +357,22 @@ def aggregate_3seed(
         "missing_runs": missing_runs,
         "scipy_available": HAS_SCIPY,
         "note_efficiency_hardware": (
-            "Mathematical quality (fixed-span Val PPL/Loss, cache parity, peak VRAM) is hardware-invariant across "
-            "A100-80GB and RTX PRO 6000 96 GB. Because confirmation seeds ran across heterogeneous GPUs, use "
-            "`a100_seed42_reference_efficiency` for strictly apples-to-apples throughput comparison."
+            "Confirmation seeds ran across heterogeneous GPUs (A100-SXM4-80GB for seed=42; faster GPUs for "
+            "several seed=43/44 runs; gpu_name was not logged in v1.0.x summaries). Use "
+            "`a100_seed42_reference_efficiency` for homogeneous throughput comparison."
         ),
+        "holm_bonferroni": {
+            "headline_30": {
+                "n_tests": sum(1 for v in raw_p_30.values() if v is not None),
+                "n_significant_005": len(surv_30),
+                "survivors": [{"test": k, "raw_p": rp, "holm_p": hp} for k, rp, hp in surv_30],
+            },
+            "all_45": {
+                "n_tests": sum(1 for v in raw_p_all.values() if v is not None),
+                "n_significant_005": len(surv_all),
+                "survivors": [{"test": k, "raw_p": rp, "holm_p": hp} for k, rp, hp in surv_all],
+            },
+        },
         "arms": arms_summary,
         "paired_tests": paired_tests,
     }
@@ -314,7 +401,7 @@ def render_markdown_tables(agg: Dict[str, Any]) -> str:
         "",
         f"- **Status:** {status}",
         f"- **Generated:** `{agg['generated_at']}`",
-        "- **Evaluation Protocol:** Fixed-span zero-confound FineWeb-Edu validation (`131,072` identical target tokens across `1K, 2K, 4K, 8K, 16K`), `250M` training tokens (`1,908` steps), PolarExpress-NorMuon + WSD `1 - sqrt(prog)` cooldown.",
+        "- **Evaluation Protocol:** Fixed-span paired FineWeb-Edu validation (`131,072` identical target tokens across `1K, 2K, 4K, 8K, 16K`), `250M` training tokens (`1,908` steps), PolarExpress-NorMuon + WSD `1 - sqrt(prog)` cooldown.",
         "",
         "## 1. Fixed-Span Context Extrapolation Perplexity (`mean ± std` across seeds)",
         "",
@@ -350,13 +437,22 @@ def render_markdown_tables(agg: Dict[str, Any]) -> str:
             f"| `{arm}` | {_fmt_ms(a['peak_vram_gb'])} | {tr_tps} | {dec_tps} | {qk_m} | {a['total_qk_clip_triggers']} |"
         )
 
+    hb30 = agg.get("holm_bonferroni", {}).get("headline_30", {})
+    hb45 = agg.get("holm_bonferroni", {}).get("all_45", {})
     lines.extend([
         "",
         "## 3. Paired Significance Tests (`A - B`, negative = `A` lower PPL; matched by seed)",
         "",
-        "*Note: For `n = 3` paired seeds, the exact two-sided Wilcoxon signed-rank test has a discrete minimum possible p-value of `2^{-(3-1)} = 0.25`. We therefore report paired `mean ± std`, two-sided paired Student t-test `p`, exact Wilcoxon `p`, Cohen's `d_z`, and seed win-rate (`wins/n`).*",
+        (
+            f"*Note: With `n = 3` paired seeds (`df = 2`, $t_{{0.975,2}} = 4.303$), the exact two-sided Wilcoxon "
+            f"signed-rank test has discrete minimum $p = 2^{{-(3-1)}} = 0.25$, and very large Cohen's $|d_z|$ "
+            f"values reflect small-sample variance estimation. Holm-Bonferroni correction at $\\alpha = 0.05$: "
+            f"**{hb30.get('n_significant_005', 0)}/{hb30.get('n_tests', 30)}** survive across the 30 headline "
+            f"comparisons (`6 × 5` lengths) and **{hb45.get('n_significant_005', 0)}/{hb45.get('n_tests', 45)}** "
+            f"across all 45 comparisons (`9 × 5`).*"
+        ),
         "",
-        "| Comparison (`A` vs `B`) | `n` | `2K` ΔPPL (`t`-test `p` / Wilcoxon `p`) | `4K` ΔPPL (`t`-test `p`) | `16K` ΔPPL (`t`-test `p`) | `2K` Wins |",
+        "| Comparison (`A` vs `B`) | `n` | `2K` ΔPPL [95% CI] (raw `p` / Holm-30 `p`) | `4K` ΔPPL [95% CI] (raw `p` / Holm-30 `p`) | `16K` ΔPPL [95% CI] (raw `p`) | `2K` Wins |",
         "|---|---:|---|---|---|---:|",
     ])
     for comp_key, comp in agg["paired_tests"].items():
@@ -368,25 +464,25 @@ def render_markdown_tables(agg: Dict[str, Any]) -> str:
         p4 = comp["by_length"]["4096"]["val_ppl"]
         p16 = comp["by_length"]["16384"]["val_ppl"]
 
-        def _fmt_p(d: Dict[str, Any], include_w: bool = False) -> str:
+        def _fmt_p(d: Dict[str, Any], include_holm: bool = False) -> str:
             md = d["mean_diff"]
-            sd = d["std_diff"]
+            lo = d.get("ci95_low")
+            hi = d.get("ci95_high")
             tp = d["t_pvalue"]
-            wp = d["wilcoxon_pvalue"]
+            hp = d.get("t_pvalue_holm_30")
             if md is None:
                 return "PENDING"
-            base = f"{md:+.3f}" if n_sh < 2 else f"{md:+.3f} ± {sd:.3f}"
             if n_sh < 2:
-                return f"{base} *(n=1)*"
+                return f"{md:+.3f} *(n=1)*"
+            ci_s = f"[{lo:+.2f}, {hi:+.2f}]" if (lo is not None and hi is not None) else ""
             tp_s = f"p={tp:.4f}" if tp is not None else "p=—"
-            if include_w:
-                wp_s = f"W p={wp:.4f}" if wp is not None else "W p=—"
-                return f"{base} ({tp_s} / {wp_s})"
-            return f"{base} ({tp_s})"
+            if include_holm and hp is not None:
+                return f"{md:+.3f} {ci_s} ({tp_s} / H30={hp:.4f})"
+            return f"{md:+.3f} {ci_s} ({tp_s})"
 
         lines.append(
             f"| `{comp['arm_a']}` vs `{comp['arm_b']}` | {n_sh} | "
-            f"{_fmt_p(p2, include_w=True)} | {_fmt_p(p4)} | {_fmt_p(p16)} | {p2['a_better_count']}/{n_sh} |"
+            f"{_fmt_p(p2, include_holm=True)} | {_fmt_p(p4, include_holm=True)} | {_fmt_p(p16)} | {p2['a_better_count']}/{n_sh} |"
         )
     lines.append("")
     return "\n".join(lines)

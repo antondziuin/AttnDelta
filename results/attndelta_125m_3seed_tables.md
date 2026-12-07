@@ -1,8 +1,8 @@
 # AttnDelta-125M 3-Seed Ablation Summary Tables
 
 - **Status:** COMPLETE (15/15 runs)
-- **Generated:** `2026-12-06 18:08:25`
-- **Evaluation Protocol:** Fixed-span zero-confound FineWeb-Edu validation (`131,072` identical target tokens across `1K, 2K, 4K, 8K, 16K`), `250M` training tokens (`1,908` steps), PolarExpress-NorMuon + WSD `1 - sqrt(prog)` cooldown.
+- **Generated:** `2026-12-07 02:27:29`
+- **Evaluation Protocol:** Fixed-span paired FineWeb-Edu validation (`131,072` identical target tokens across `1K, 2K, 4K, 8K, 16K`), `250M` training tokens (`1,908` steps), PolarExpress-NorMuon + WSD `1 - sqrt(prog)` cooldown.
 
 ## 1. Fixed-Span Context Extrapolation Perplexity (`mean ± std` across seeds)
 
@@ -26,16 +26,16 @@
 
 ## 3. Paired Significance Tests (`A - B`, negative = `A` lower PPL; matched by seed)
 
-*Note: For `n = 3` paired seeds, the exact two-sided Wilcoxon signed-rank test has a discrete minimum possible p-value of `2^{-(3-1)} = 0.25`. We therefore report paired `mean ± std`, two-sided paired Student t-test `p`, exact Wilcoxon `p`, Cohen's `d_z`, and seed win-rate (`wins/n`).*
+*Note: With `n = 3` paired seeds (`df = 2`, $t_{0.975,2} = 4.303$), the exact two-sided Wilcoxon signed-rank test has discrete minimum $p = 2^{-(3-1)} = 0.25$, and very large Cohen's $|d_z|$ values reflect small-sample variance estimation. Holm-Bonferroni correction at $\alpha = 0.05$: **2/30** survive across the 30 headline comparisons (`6 × 5` lengths) and **1/45** across all 45 comparisons (`9 × 5`).*
 
-| Comparison (`A` vs `B`) | `n` | `2K` ΔPPL (`t`-test `p` / Wilcoxon `p`) | `4K` ΔPPL (`t`-test `p`) | `16K` ΔPPL (`t`-test `p`) | `2K` Wins |
+| Comparison (`A` vs `B`) | `n` | `2K` ΔPPL [95% CI] (raw `p` / Holm-30 `p`) | `4K` ΔPPL [95% CI] (raw `p` / Holm-30 `p`) | `16K` ΔPPL [95% CI] (raw `p`) | `2K` Wins |
 |---|---:|---|---|---|---:|
-| `block_attnres_kda` vs `e0_baseline` | 3 | -1.582 ± 0.167 (p=0.0037 / W p=0.2500) | -2.036 ± 0.116 (p=0.0011) | -76.681 ± 33.339 (p=0.0576) | 3/3 |
-| `block_attnres_kda` vs `f3_kda_rnope` | 3 | -0.879 ± 0.177 (p=0.0133 / W p=0.2500) | -0.826 ± 0.062 (p=0.0019) | -1.381 ± 2.165 (p=0.3842) | 3/3 |
-| `block_attnres_kda` vs `mhc_kda` | 3 | -1.025 ± 0.452 (p=0.0592 / W p=0.2500) | -0.957 ± 0.363 (p=0.0448) | -2.247 ± 0.214 (p=0.0030) | 3/3 |
-| `block_attnres_kda` vs `static4hc_kda` | 3 | -0.350 ± 0.164 (p=0.0664 / W p=0.2500) | -0.378 ± 0.117 (p=0.0302) | -0.028 ± 0.773 (p=0.9551) | 3/3 |
-| `static4hc_kda` vs `f3_kda_rnope` | 3 | -0.529 ± 0.090 (p=0.0095 / W p=0.2500) | -0.448 ± 0.082 (p=0.0110) | -1.353 ± 2.330 (p=0.4204) | 3/3 |
-| `static4hc_kda` vs `e0_baseline` | 3 | -1.232 ± 0.167 (p=0.0060 / W p=0.2500) | -1.658 ± 0.149 (p=0.0027) | -76.652 ± 33.433 (p=0.0580) | 3/3 |
-| `mhc_kda` vs `f3_kda_rnope` | 3 | +0.146 ± 0.505 (p=0.6662 / W p=0.7500) | +0.130 ± 0.381 (p=0.6132) | +0.866 ± 2.378 (p=0.5927) | 1/3 |
-| `mhc_kda` vs `e0_baseline` | 3 | -0.557 ± 0.287 (p=0.0784 / W p=0.2500) | -1.079 ± 0.257 (p=0.0184) | -74.433 ± 33.129 (p=0.0601) | 3/3 |
-| `f3_kda_rnope` vs `e0_baseline` | 3 | -0.703 ± 0.245 (p=0.0381 / W p=0.2500) | -1.210 ± 0.158 (p=0.0057) | -75.299 ± 35.479 (p=0.0667) | 3/3 |
+| `block_attnres_kda` vs `e0_baseline` | 3 | -1.582 [-2.00, -1.17] (p=0.0037 / H30=0.0919) | -2.036 [-2.33, -1.75] (p=0.0011 / H30=0.0326) | -76.681 [-159.50, +6.14] (p=0.0576) | 3/3 |
+| `block_attnres_kda` vs `f3_kda_rnope` | 3 | -0.879 [-1.32, -0.44] (p=0.0133 / H30=0.2785) | -0.826 [-0.98, -0.67] (p=0.0019 / H30=0.0529) | -1.381 [-6.76, +4.00] (p=0.3842) | 3/3 |
+| `block_attnres_kda` vs `mhc_kda` | 3 | -1.025 [-2.15, +0.10] (p=0.0592 / H30=0.8434) | -0.957 [-1.86, -0.05] (p=0.0448 / H30=0.7622) | -2.247 [-2.78, -1.72] (p=0.0030) | 3/3 |
+| `block_attnres_kda` vs `static4hc_kda` | 3 | -0.350 [-0.76, +0.06] (p=0.0664 / H30=0.8434) | -0.378 [-0.67, -0.09] (p=0.0302 / H30=0.5435) | -0.028 [-1.95, +1.89] (p=0.9551) | 3/3 |
+| `static4hc_kda` vs `f3_kda_rnope` | 3 | -0.529 [-0.75, -0.31] (p=0.0095 / H30=0.2238) | -0.448 [-0.65, -0.24] (p=0.0110 / H30=0.2421) | -1.353 [-7.14, +4.43] (p=0.4204) | 3/3 |
+| `static4hc_kda` vs `e0_baseline` | 3 | -1.232 [-1.65, -0.82] (p=0.0060) | -1.658 [-2.03, -1.29] (p=0.0027) | -76.652 [-159.70, +6.40] (p=0.0580) | 3/3 |
+| `mhc_kda` vs `f3_kda_rnope` | 3 | +0.146 [-1.11, +1.40] (p=0.6662 / H30=1.0000) | +0.130 [-0.82, +1.08] (p=0.6132 / H30=1.0000) | +0.866 [-5.04, +6.77] (p=0.5927) | 1/3 |
+| `mhc_kda` vs `e0_baseline` | 3 | -0.557 [-1.27, +0.16] (p=0.0784) | -1.079 [-1.72, -0.44] (p=0.0184) | -74.433 [-156.73, +7.86] (p=0.0601) | 3/3 |
+| `f3_kda_rnope` vs `e0_baseline` | 3 | -0.703 [-1.31, -0.10] (p=0.0381) | -1.210 [-1.60, -0.82] (p=0.0057) | -75.299 [-163.43, +12.84] (p=0.0667) | 3/3 |
